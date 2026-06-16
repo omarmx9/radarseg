@@ -1,0 +1,11 @@
+# dataset — too large for git (5.1 GB HDF5 + 13k prepared npz files)
+data/
+
+# model checkpoints and generated outputs
+work_dirs/
+
+# python
+__pycache__/
+*.pyc
+*.pyo
+.env
