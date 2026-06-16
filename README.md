@@ -56,6 +56,54 @@ RadarScenes was chosen over alternatives (nuScenes radar: 300 GB, detection-only
 | Features per point | `x_cc`, `y_cc`, `z_cc` (≈0), `vr_compensated`, `rcs` |
 | Split | 80 / 20 by **scene** (not by frame — consecutive frames 25 ms apart are near-identical) |
 
+### How per-point labels work
+
+```mermaid
+flowchart TD
+    subgraph HDF5["RadarScenes HDF5 — per radar return"]
+        R["raw return\n(x, y, vr, rcs)\n+ label 0–11"]:::red
+    end
+
+    subgraph MAP["Label mapping  LABEL_MAP[12→6]"]
+        direction LR
+        L0["noise→STATIC"]:::orange
+        L1["car→CAR"]:::orange
+        L2["ped→PED"]:::orange
+        L3["bicycle+moto→TWO_WHEELER"]:::orange
+        L4["truck+bus+lv→LARGE_VEH"]:::orange
+        L5["train+animal→STATIC"]:::orange
+    end
+
+    subgraph ACC["Sweep accumulation  ×5 frames"]
+        F1["frame t"]:::blue
+        F2["frame t-1 → odometry transform"]:::blue
+        F3["frame t-2 → odometry transform"]:::blue
+        F4["frame t-3 → odometry transform"]:::blue
+        F5["frame t-4 → odometry transform"]:::blue
+        NPZ["window .npz\npoints [N×5]  labels [N]"]:::blue
+    end
+
+    subgraph TRAIN["PointNet++ training"]
+        S["sample 1024 pts"]:::pink
+        CE["weighted cross-entropy\nper point"]:::pink
+    end
+
+    R --> MAP
+    MAP --> ACC
+    F1 & F2 & F3 & F4 & F5 --> NPZ
+    NPZ --> TRAIN
+
+    classDef red    fill:#FF5252,color:#fff,stroke-width:0
+    classDef orange fill:#FF9800,color:#fff,stroke-width:0
+    classDef blue   fill:#2196F3,color:#fff,stroke-width:0
+    classDef pink   fill:#E91E63,color:#fff,stroke-width:0
+    classDef green  fill:#4CAF50,color:#fff,stroke-width:0
+```
+
+Each radar return carries its class label from the HDF5 through accumulation and into training. Odometry transforms shift the `(x, y)` coordinates of older frames into the current frame's sensor space — the label stays attached to the point and does not change. The model receives `[N × 5]` points and predicts one class per point; loss is scaled per point by `CLASS_WEIGHTS[label]`.
+
+---
+
 ### Class mapping
 
 The 12 raw labels are consolidated to 6 before training. Rare classes (animal, train, other dynamic) that appear in under 0.1% of points are merged into STATIC; large vehicle types are consolidated. This follows the RadarScenes benchmark protocol.
