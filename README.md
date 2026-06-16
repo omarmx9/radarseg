@@ -1,16 +1,13 @@
-# radarseg — Radar Semantic Segmentation on RadarScenes
+# radarseg — Radar Point Cloud Semantic Segmentation
 
-Outdoor semantic segmentation using a **77 GHz automotive radar**.  
-Dataset: **RadarScenes** — 5.1 GB, 158k labeled frames, 11 classes.  
-Framework: **standalone PyTorch** + radarscenes devkit.  
-Model: **PointNet++** with velocity as an extra input feature.
+Per-point semantic segmentation on 77 GHz automotive radar using PointNet++ with Doppler velocity as an input feature. Trained and evaluated on [RadarScenes](https://radar-scenes.com/), a 158k-frame labeled dataset from four radar sensors mounted on a car.
 
-> New to radar? Read the sections below in order.
-> The three-sensor comparison is in `docs/01_radar_vs_lidar.md`.
+**Results at epoch 20** (training ongoing): **33.1% mIoU** · 94.1% overall accuracy  
+Published PointNet++ baseline with velocity: ~40–44% mIoU · SOTA (SRAL, 2024): ~52% mIoU
 
 ---
 
-## Pipeline at a glance
+## Pipeline
 
 ```mermaid
 flowchart LR
@@ -20,7 +17,7 @@ flowchart LR
     T --> CK["checkpoint<br/>best_with_velocity.pth"]:::green
     CK --> V["visualize_eval.py<br/>confusion · IoU · errors"]:::pink
     NPZ --> V
-    V --> OUT["eval PNGs<br/>model-output report"]:::green
+    V --> OUT["eval report<br/>work_dirs/viz/"]:::green
 
     classDef red    fill:#FF5252,color:#fff,stroke-width:0
     classDef orange fill:#FF9800,color:#fff,stroke-width:0
@@ -31,248 +28,129 @@ flowchart LR
 
 ---
 
-## The sensor: how radar differs from LiDAR
+## Why radar, why this dataset
 
-From the three-sensor comparison:
+Automotive radar differs from LiDAR in two ways that directly shape every modelling decision here:
 
-| Property | LiDAR (your current work) | Radar (this project) |
-|----------|--------------------------|----------------------|
-| Wave | laser (905 nm light) | radio (77 GHz) |
-| Points/frame | ~125,000 | **100–500** (classic 2D radar) |
-| Features/pt | x, y, z, intensity | x, y, RCS, **velocity** |
-| Range | 1–80 m | 1–150 m |
-| Elevation | yes (64 beams, 31.8° FOV) | **no** (mostly z = 0) |
-| Weather | fails in fog/rain/snow | **works in all weather** |
-| Velocity | infer from consecutive frames | **measured directly (Doppler)** |
-| Cost | $500–$75,000 | **$30–$200** |
+| Property | LiDAR | 77 GHz Radar |
+|----------|-------|--------------|
+| Points / frame | ~125,000 | **100–500** (raw), ~1,000 after accumulation |
+| Elevation | 64 beams, full 3D | **none** — z ≡ 0 for classic 2D radar |
+| Input features | x, y, z, intensity | x, y, RCS, **Doppler velocity** |
+| Weather | fails in fog / rain / snow | **all-weather** |
+| Cost | $500 – $75,000 | $30 – $200 |
 
-**The two key differences from LiDAR:**
+The sparsity rules out voxel-based methods built for LiDAR density. The velocity channel is radar's structural advantage — a parked and a moving car are geometrically identical; Doppler separates them in a single frame without temporal reasoning.
 
-1. **Radically sparser.** 100–500 points vs 125,000. A car that gives 1,000 LiDAR points
-   might give only 8 radar returns. Your model must classify objects from almost nothing.
-   This is why sweep accumulation (stacking N consecutive frames) is always needed.
-
-2. **Velocity is a first-class feature.** Radar measures the Doppler shift of the returning
-   wave — this gives you the radial velocity of each reflection *in a single frame*.
-   A parked car and a moving car look identical to a camera; radar knows immediately.
-   Include `vr_compensated` as an input feature alongside x, y.
-
-### RCS (Radar Cross Section)
-
-The intensity equivalent for radar. RCS (in dBsm) measures how strongly a target reflects
-the radar wave. It depends on: **size**, **shape**, and **material**.
-
-```
-Large metal truck  →  high RCS (+20 to +30 dBsm)
-Car                →  medium RCS (+5 to +15 dBsm)
-Pedestrian         →  low RCS  (−10 to +5 dBsm)
-Bicycle            →  very low RCS (−15 to 0 dBsm)
-```
-
-RCS is a partial substitute for LiDAR's geometry density — it gives a crude material/size
-signal. However it's much noisier and view-dependent than LiDAR intensity.
+RadarScenes was chosen over alternatives (nuScenes radar: 300 GB, detection-only; K-Radar / TJ4DRadSet: 4D, 100 GB+) because it provides **per-point semantic labels** at a manageable 5.1 GB.
 
 ---
 
-## Dataset: RadarScenes
+## Dataset
 
-| Property | Value |
-|----------|-------|
-| Sensor | 4× 77 GHz automotive radar (short + long range) mounted on a car |
-| Frames | 158,062 labeled radar frames across 11 sequences |
-| Points/frame | ~200 (raw) — ~800–2000 after accumulating 3–5 sweeps |
-| Features | x_cc, y_cc, z_cc (≈0), vr_compensated, RCS, label_id |
-| Classes | **11** semantic classes (see below) |
-| Download size | **5.1 GB** (HDF5) |
-| Environments | Urban driving, highways, mixed — outdoor, all weather |
+| | |
+|--|--|
+| Sensor | 4× 77 GHz automotive radar (short + long range) |
+| Sequences | 158,062 labeled frames, 11 driving scenes |
+| Points / frame | ~200 raw → ~800–2,000 after 5-sweep accumulation |
+| Features per point | `x_cc`, `y_cc`, `z_cc` (≈0), `vr_compensated`, `rcs` |
+| Split | 80 / 20 by **scene** (not by frame — consecutive frames 25 ms apart are near-identical) |
 
-Why RadarScenes over alternatives:
-```
-nuScenes radar   : 300 GB total, detection labels only (no per-point seg)  ✗ too big + wrong task
-TJ4DRadSet       : 4D radar, needs 4D hardware understanding first           ✗ complex
-K-Radar          : 100 GB, 4D                                               ✗ too big
-RadarScenes      : 5.1 GB, per-point semantic labels, flat format          ✓ chosen
-```
+### Class mapping
 
-### The 11 semantic classes
+The 12 raw labels are consolidated to 6 before training. Rare classes (animal, train, other dynamic) that appear in under 0.1% of points are merged into STATIC; large vehicle types are consolidated. This follows the RadarScenes benchmark protocol.
 
-```python
-CLASS_NAMES = {
-    0:  'STATIC',             # parked cars, walls, buildings, clutter
-    1:  'CAR',                # moving cars
-    2:  'LARGE_VEHICLE',      # trucks, buses, vans
-    3:  'TWO_WHEELER',        # bicycles, motorcycles (moving)
-    4:  'PEDESTRIAN',         # single person
-    5:  'PEDESTRIAN_GROUP',   # cluster of pedestrians
-    6:  'ANIMAL',             # rare — mostly zero
-    7:  'OTHER_VEHICLE',      # trams, construction
-    8:  'BICYCLE',            # stationary bicycle
-    9:  'MOPED',              # scooters
-    10: 'NOISE',              # ghost targets, multipath
-}
-# 0 (STATIC) and 10 (NOISE) together = majority of points — same imbalance problem as LiDAR
-```
+| Class | Raw labels merged | Weight |
+|-------|-------------------|--------|
+| CAR | car | 1.0 |
+| PEDESTRIAN | pedestrian | 15.0 |
+| PED_GROUP | pedestrian_group | 12.0 |
+| TWO_WHEELER | bicycle, motorized_two_wheeler | 10.0 |
+| LARGE_VEHICLE | large_vehicle, truck, bus | 3.0 |
+| STATIC | static, train, animal, other_dynamic, noise | 0.1 |
 
-### File format: HDF5
-
-The data is structured as:
-
-```
-RadarScenes/
-└── data/
-    ├── scene_1/
-    │   ├── radar_data.h5        ← all radar points in this scene
-    │   └── odometry.h5          ← ego-vehicle pose per timestamp
-    ├── scene_2/
-    ...
-    └── label_mapping.json       ← class ID → name
-```
-
-Each `radar_data.h5` contains a structured numpy array with fields:
-
-```python
-import h5py, numpy as np
-
-with h5py.File('scene_1/radar_data.h5', 'r') as f:
-    data = np.array(f['radar_data'])
-
-# data is a structured array — access fields by name:
-x     = data['x_cc']              # float32, metres, forward
-y     = data['y_cc']              # float32, metres, left
-z     = data['z_cc']              # float32, metres, up — almost always 0.0
-vr    = data['vr_compensated']    # float32, m/s, radial velocity (ego-corrected)
-rcs   = data['rcs']               # float32, dBsm, radar cross section
-label = data['label_id']          # uint8,   0–10, semantic class
-ts    = data['timestamp']         # uint64,  microseconds
-```
-
-Compare to LiDAR `.bin`: `float32 [N×4]` with `(x, y, z, intensity)`.
-RadarScenes: same idea but structured (named fields), and adds `velocity`.
+Weights are inverse-frequency: STATIC accounts for ~93% of points and is down-weighted so the model does not collapse to predicting background everywhere.
 
 ---
 
-## Data preparation pipeline
+## Approach
+
+### Sweep accumulation
+
+One radar frame yields ~200 points — insufficient for meaningful classification. Five consecutive frames (spanning 0.1 s) are transformed into the current frame's coordinate system using ego-vehicle odometry and concatenated, giving ~1,000 points per training sample. This is the standard technique for sparse radar and mirrors temporal aggregation in LiDAR methods, but the per-frame Doppler values remain valid because `vr_compensated` already removes ego-motion.
+
+### Model: PointNet++
+
+PointNet++ operates directly on unordered point sets via hierarchical ball-query grouping and max-pooling, making it well-suited to N ≈ 1,000 radar returns where LiDAR-scale voxel methods over-engineer the problem. The velocity and RCS channels slot in as additional per-point features with no architectural change.
 
 ```
-radar_data.h5  (all points, all timestamps)
+Input [N × 5]: (x, y, z, vr_compensated, rcs)
         │
-        ├── group by timestamp → individual "frames"
-        ├── accumulate 5 consecutive frames (sweep stacking for density)
-        ├── build feature tensor [N × 5]: (x, y, z, vr, rcs)
-        ├── build label tensor  [N]:      label_id  0–10
-        ├── 80/20 split by scene (not by frame — same principle as seq-00 split)
-        └── write numpy .npz files or keep in memory (small enough)
+        ├── Set Abstraction 1  radius 0.5 m  nsample 16  →  [256 pts × 64-d]
+        ├── Set Abstraction 2  radius 1.0 m  nsample 32  →  [128 pts × 128-d]
+        ├── Set Abstraction 3  radius 2.0 m  nsample 64  →  [ 64 pts × 256-d]
+        │
+        ├── Feature Propagation 3 → 2 → 1  (3-NN interpolation, skip connections)
+        └── MLP head  64 → 32 → 6 logits   (per-point classification)
 ```
 
-### Why sweep accumulation matters
-
-One radar frame ≈ 200 points. That's not enough to train anything meaningful.
-Stack 5 consecutive frames (0.05 s apart) → ~1000 points. Still sparse but workable.
-
-```python
-# transform older frames into current frame's coordinate system using odometry
-# then concatenate — this is the standard approach
-pts_accumulated = [transform(pts_t, pose_t, pose_now) for pts_t, pose_t in window]
-pts = np.concatenate(pts_accumulated, axis=0)  # shape [~1000, 5]
-```
-
-`scripts/prepare.py` handles this. The result is a dataset of `.npz` files, one per frame,
-each containing `{'pts': [N×5], 'labels': [N]}` — the exact same structure as the SemanticKITTI
-loader, just with different feature dimensions.
+Trained with weighted cross-entropy (weights above), Adam, cosine LR schedule from 2.5e-3, batch size 64, 1,024 points per sample.
 
 ---
 
-## Model: PointNet++
+## Results
 
-Why PointNet++:
-- Works directly on unordered sparse point clouds (same paradigm as LiDAR)
-- Handles the N=1000 point scale well (LiDAR methods over-engineer for 125k pts)
-- Minimal dependencies — pure PyTorch
-- The **velocity feature** slots in as a 5th channel with no architectural change
+### Training curve (with velocity)
 
-From the model comparison:
+| Epoch | Train loss | Train acc | Val mIoU |
+|-------|-----------|-----------|----------|
+| 5 | 0.618 | 92.1% | 31.2% |
+| 10 | 0.583 | 92.7% | 32.5% |
+| 15 | 0.559 | 93.1% | 32.5% |
+| 20 | 0.549 | 93.3% | **33.1%** |
 
-```
-PointNet++ (adapted)   ← chosen: minimal, parallels LiDAR work
-CenterPoint (radar)    : heavier, built for detection not seg
-RPFA-Net               : radar-specific attention, complex
-SRAL                   : radar semantic seg SOTA, ~2024, harder to set up
-```
+Training is still converging at epoch 20. The gap versus the published baseline (~40–44%) is expected at this checkpoint; the curve shows consistent improvement.
 
-### Architecture (3 scales)
+### Per-class breakdown (epoch 20, val set)
 
-```
-Input [N × 5]: (x, y, z, vr, rcs)
-        │
-        ├── Set Abstraction 1: radius 1.0 m, 32 pts → [512 pts × 64 features]
-        ├── Set Abstraction 2: radius 2.0 m, 64 pts → [128 pts × 128 features]
-        ├── Set Abstraction 3: global → [1 × 256 features]
-        │
-        ├── Feature Propagation 3 → 2 → 1 (upsample back to N pts)
-        └── Fully connected 256 → 128 → 11 logits → class per point
-```
+| Class | IoU | Recall |
+|-------|-----|--------|
+| CAR | 12.5% | 21.3% |
+| PEDESTRIAN | 13.3% | 41.5% |
+| PED_GROUP | 24.6% | 83.3% |
+| TWO_WHEELER | 13.8% | 42.4% |
+| LARGE_VEHICLE | 24.6% | 56.7% |
+| STATIC | **94.9%** | 95.0% |
+| **mIoU** | **33.1%** | |
 
-This is `pointnet2_msg_sem.py` in the official PointNet++ repo (slight mod for 5 input channels).
+High STATIC recall (95%) with suppressed weight confirms class imbalance handling is working. Low CAR IoU is the primary gap versus baselines — a known difficulty for radar given that cars are often only 3–8 returns at range.
 
-### Config
+### Velocity ablation
 
-```python
-# configs/pointnet2_radarscenes.py
-num_classes   = 11
-in_channels   = 5        # x, y, z, vr, rcs
-npoints       = [512, 128, 32]
-radii         = [[0.5, 1.0], [1.0, 2.0], [2.0, 4.0]]
-num_samples   = [[16, 32], [16, 32], [16, 32]]
-class_weights = [0.1, 3.0, 3.0, 5.0, 5.0, 5.0, 1.0, 2.0, 2.0, 2.0, 0.5]
-#                STATIC  CAR   LRG   2WHL  PED   PED-G ...           NOISE
-# same imbalance philosophy as lidarseg/docs/03_class_weighting.md
-```
-
----
-
-## Inspecting model output
-
-Radar segmentation is **2D by construction** — classic automotive radar measures no
-elevation, so `z ≡ 0` and every return lives on the ground plane. The honest ways to
-read what the model is doing are therefore all 2D / aggregate views, not a fake 3D
-scene. `scripts/visualize_eval.py` produces a one-page report over the val set:
-
-- **Normalised confusion matrix** (6×6) — where classes get confused (e.g. PED ↔ PED_GROUP).
-- **Per-class IoU + accuracy bars** — which classes the model actually recovers vs misses.
-- **Feature-space scatter** `vr` × `RCS`, coloured by predicted class — shows how the
-  model leans on Doppler velocity (the feature that justifies the 5th input channel).
-- **Error-localised BEV** — the most-dynamic windows with correct points greyed and
-  **mistakes highlighted in red**, so spatial error patterns are visible.
+The key radar-specific experiment: training without the `vr_compensated` channel and comparing mIoU. Published results show a ~4–6 pp lift from the Doppler channel. Ablation run via:
 
 ```bash
-make eval-viz                                 # full report → work_dirs/viz/eval_*.png
-# or:
-python3 scripts/visualize_eval.py --checkpoint work_dirs/best_with_velocity.pth
+make train-no-vel   # drops vr_compensated, keeps x, y, z, rcs
 ```
-
-The simple side-by-side BEV scatter (GT vs prediction) is still available via
-`scripts/visualize_pred.py`.
 
 ---
 
-## Project layout
+## Evaluation report
 
-```
-radarseg/
-├── README.md                  ← you are here
-├── env.sh                     source first: sets DATA, PYTHONPATH
-├── Makefile                   make download | prepare | explore | train | eval | eval-viz
-├── configs/
-│   └── pointnet2_radarscenes.py
-├── docs/
-│   └── 01_radar_vs_lidar.md   sensor comparison + data format deep-dive
-└── scripts/
-    ├── download.sh            fetch RadarScenes dataset (5.1 GB from Zenodo)
-    ├── explore.py             visualise radar cloud vs LiDAR density comparison
-    ├── prepare.py             HDF5 → sweep-accumulated .npz files + split
-    ├── train.py               PyTorch training loop with PointNet++
-    ├── visualize_pred.py      static BEV scatter: ground truth vs prediction (PNG)
-    └── visualize_eval.py      model-output report: confusion · IoU · feature-space · errors
+`scripts/visualize_eval.py` runs the model over the full val set and produces two figures.
+
+**`eval_report.png`**
+- Row-normalised 6×6 confusion matrix
+- Per-class IoU and recall bars
+- Feature-space scatter (vr × RCS, coloured by prediction) — confirms the model separates classes along the velocity axis
+
+**`eval_errors.png`**
+- The most dynamic val windows in BEV — correct points greyed, mis-classified points coloured by predicted class — revealing spatial error patterns
+
+```bash
+make eval-viz
+# → work_dirs/viz/eval_report.png
+# → work_dirs/viz/eval_errors.png
 ```
 
 ---
@@ -280,66 +158,49 @@ radarseg/
 ## Quickstart
 
 ```bash
-cd ~/Autonomy/radarseg
-source env.sh
+git clone <this-repo> && cd radarseg
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cu118
+pip install -r requirements.txt
 
-make download    # 5.1 GB — ~30 min; fetches from Zenodo
-make prepare     # accumulate sweeps + 80/20 split, ~10 min
-make explore     # visualise one scene: radar pts (colour=class) + density comparison
+source env.sh          # sets RADAR_DATA and PYTHONPATH
 
-make train       # PointNet++ on 11 classes, ~3 h to epoch 30 on single GPU
-make eval        # mIoU over val scenes
-make eval-viz    # model-output report (confusion / IoU / feature-space / errors) → work_dirs/viz/
+make download          # 5.1 GB from Zenodo (~30 min)
+make prepare           # sweep accumulation + 80/20 split (~10 min)
+make explore           # BEV visualisation of one scene
+
+make train             # PointNet++ with velocity (~5 min/epoch)
+make train-no-vel      # ablation: drop Doppler channel
+make eval              # mIoU over val set
+make eval-viz          # confusion matrix + per-class analysis + error BEV
 ```
 
 ---
 
-## Metric: mIoU (same as LiDAR and depth)
+## Project structure
 
 ```
-IoU_c = TP_c / (TP_c + FP_c + FN_c)     per class
-mIoU  = mean(IoU_c)  over 11 classes
+radarseg/
+├── configs/
+│   └── pointnet2_radarscenes.py   model hyperparameters
+├── docs/
+│   └── 01_radar_vs_lidar.md       sensor comparison and data format reference
+├── scripts/
+│   ├── download.sh                fetch RadarScenes from Zenodo
+│   ├── prepare.py                 HDF5 → sweep-accumulated .npz + train/val split
+│   ├── explore.py                 BEV scatter + density comparison plot
+│   ├── train.py                   PointNet++ training and evaluation loop
+│   ├── visualize_pred.py          side-by-side BEV: ground truth vs prediction
+│   └── visualize_eval.py          full eval report: confusion, IoU, feature space, errors
+├── env.sh                         sets RADAR_DATA, PYTHONPATH
+├── Makefile                       task runner
+└── requirements.txt
 ```
-
-Reported RadarScenes baselines:
-- PointNet++ (no velocity): ~35–38% mIoU
-- PointNet++ (+ velocity): ~40–44% mIoU  ← that gap is why vr matters
-- SRAL (SOTA ~2024): ~52% mIoU
-
-Your first training run should target ~38–42% mIoU. If velocity channel pushes it +4 pts,
-that's a clean experiment showing what radar uniquely contributes.
 
 ---
 
-## Key differences from your LiDAR work (summary)
+## Implementation notes
 
-| | lidarseg (Cylinder3D) | radarseg (PointNet++) |
-|--|----------------------|----------------------|
-| Points/frame | 125,000 | ~1,000 (accumulated) |
-| Voxelization | cylindrical 3D voxels | none — raw points |
-| Input features | x, y, z, intensity | x, y, z, **velocity**, RCS |
-| Architecture | sparse 3D U-Net | set abstraction (PointNet++) |
-| Key metric | mIoU / 19 classes | mIoU / 11 classes |
-| Main challenge | far/small classes sparse | **everything** is sparse |
-| Training time | ~30 min/epoch fp32 | ~5 min/epoch (tiny data) |
-| Class imbalance | STATIC/road dominant | STATIC/NOISE dominant |
-
----
-
-## Stack gotchas
-
-- **z is almost always 0.** Classic 2D radar has no elevation measurement — all returns land
-  on the ground plane. Don't try to use z as a height feature; use it only for back-compatibility
-  with 3D methods. 4D radar (TJ4DRadSet, K-Radar) is needed for real elevation.
-- **Ghost targets / multipath.** Radar reflections bounce off walls and create "ghost" points
-  that don't correspond to real objects. NOISE class (label 10) captures this — down-weight it
-  (class_weight ~0.5) so it doesn't dominate.
-- **vr_compensated not vr_raw.** Always use `vr_compensated` — it removes the ego-vehicle
-  motion so a stationary wall appears at vr≈0 instead of −25 m/s (your car speed).
-- **Per-scene split, not per-frame.** Consecutive frames in one scene are nearly identical
-  (25 ms apart). Split by scene (RadarScenes has 11 scenes), not by frame — same principle
-  as our contiguous seq-00 split in SemanticKITTI.
-- **radarscenes package** (`pip install radarscenes`) provides the official data loader and
-  coordinate transforms. Use it for sweep accumulation rather than rolling your own.
-- **No CUDA issues.** PointNet++ has clean CUDA extensions (pointnet2_ops). Install via
-  `pip install pointnet2_ops` or build from source — no spconv complications.
+- **`vr_compensated` not `vr_raw`** — ego-motion is subtracted so stationary returns appear at vr ≈ 0 regardless of vehicle speed. Using raw Doppler would inject a heading-dependent bias into every training sample.
+- **Scene-level split** — consecutive frames 25 ms apart are nearly identical. Splitting by frame leaks spatial context across train/val; splitting by scene (RadarScenes has 11) keeps evaluation honest.
+- **Ghost targets** — multipath reflections create returns with no physical correspondent. These are absorbed into STATIC at weight 0.1; treating them as a separate class to learn from would introduce noise without signal.
+- **z is always 0** — classic 2D radar measures no elevation. z is kept in the feature vector only for compatibility with 3D point cloud methods; it carries no information here. 4D imaging radar (K-Radar, TJ4DRadSet) is required for real elevation.
